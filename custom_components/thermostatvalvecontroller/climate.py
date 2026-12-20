@@ -219,7 +219,6 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
         self._valve_position_mapping = valve_position_mapping
         self._sorted_valve_mapping_keys = sorted(self._valve_position_mapping.keys())
         self._min_valve_position = min(self._valve_position_mapping.values())
-        self._max_valve_position = max(self._valve_position_mapping.values())
 
         self._presets = presets
         self._presets_inv = {v: k for k, v in presets.items()}
@@ -550,7 +549,7 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
             current_temp: float | None, target_temp: float | None
         ) -> float:
             """Calculate the valve position based on the current and target temperature."""
-            if not current_temp or not target_temp:
+            if current_temp is None or target_temp is None:
                 _LOGGER.warning(
                     "Current or target temperature is None, setting valve %s to emergency position",
                     self._valve_entity_id,
@@ -559,25 +558,10 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
 
             temp_difference = round(target_temp - current_temp, 1)
 
-            # Handle cases outside the defined range
-            if temp_difference <= self._sorted_valve_mapping_keys[0]:
-                # Return minimum value
-                return self._min_valve_position
-
-            if temp_difference >= self._sorted_valve_mapping_keys[-1]:
-                # Return maximum value
-                return self._valve_position_mapping[self._sorted_valve_mapping_keys[-1]]
-
-            # Find the appropriate valve position
-            for i, mapping_diff in enumerate(self._sorted_valve_mapping_keys):
-                if temp_difference <= mapping_diff:
-                    # Return the position from the previous threshold
-                    return self._valve_position_mapping[
-                        self._sorted_valve_mapping_keys[i - 1]
-                    ]
-
-            # Temp diff is higher than the highest threshold, fall back to max
-            return self._max_valve_position
+            for threshold in reversed(self._sorted_valve_mapping_keys):
+                if temp_difference > threshold:
+                    return self._valve_position_mapping[threshold]
+            return self._min_valve_position
 
         # Get new valve position
         new_valve_position = calculate_valve_position(
