@@ -216,6 +216,8 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
         self._pending_update_task: asyncio.Task | None = None
         self._min_temp_change_step = min_temp_change_step
         self._last_valve_update_temp: float | None = None
+        # Valves that were unavailable when their position should have been set
+        self._missed_valve_entity_ids: set[str] = set()
 
         self._valve_position_mapping = valve_position_mapping
         self._sorted_valve_mapping_keys = sorted(self._valve_position_mapping.keys())
@@ -255,14 +257,9 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
                 if event is not None:
                     self.async_write_ha_state()
 
-            if any(
-                (vs := self.hass.states.get(vid))
-                and vs.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
-                for vid in self._all_valve_entity_ids
-            ):
-                self.hass.async_create_task(
-                    self._check_valve_initial_state(), eager_start=True
-                )
+            self.hass.async_create_task(
+                self._check_valve_initial_state(), eager_start=True
+            )
 
         # Restore previous state if available
         if (last_state := await self.async_get_last_state()) is not None:
@@ -330,7 +327,23 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
         #     self.hass.async_create_task(
         #         self._check_switch_initial_state(), eager_start=True
         #     )
+        if (
+            new_state.state != STATE_UNAVAILABLE
+            and new_state.entity_id in self._missed_valve_entity_ids
+        ):
+            self._missed_valve_entity_ids.discard(new_state.entity_id)
+            self.hass.async_create_task(
+                self._catch_up_valve(new_state.entity_id), eager_start=True
+            )
         self.async_write_ha_state()
+
+    async def _catch_up_valve(self, valve_entity_id: str) -> None:
+        """Apply the current position after a valve missed an update."""
+        if self._hvac_mode == HVACMode.OFF:
+            # The other valves may have been changed manually in the meantime.
+            await self._set_valve_position(self._min_valve_position, [valve_entity_id])
+        else:
+            await self._async_control_heating(force=True)
 
     async def _check_valve_initial_state(self) -> None:
         """Sets the valve to the correct position on startup."""
@@ -482,27 +495,14 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
             self._last_valve_update_temp = None
             return
 
-        current_valve_state = self.hass.states.get(self._valve_entity_id)
-
-        if current_valve_state is None or current_valve_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-            _LOGGER.error(
-                "Failed to update the valve position because entity %s is not available (state: %s)",
-                self._valve_entity_id,
-                current_valve_state.state if current_valve_state else "missing",
-            )
-            return
-
-        try:
-            current_valve_position = float(current_valve_state.state)
-        except (ValueError, TypeError):
-            _LOGGER.error(
-                "Failed to update the valve position because parsing of the current state has failed: %s",
-                current_valve_state.state,
-            )
-            return
-
         # Check if we are in the min cycle duration, skip updating valve if so.
-        if not force and self._min_cycle_duration:
+        # An unavailable main valve has no position to keep.
+        if (
+            not force
+            and self._min_cycle_duration
+            and self._is_valve_available(self._valve_entity_id)
+        ):
+            current_valve_state = self.hass.states.get(self._valve_entity_id)
             try:
                 # Check if the valve has been in its current state for the minimum duration
                 long_enough = condition.state(
@@ -590,6 +590,9 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
         #       (maybe this check here isn't even neccessary in this case).
         all_valves_at_target = True
         for vid in self._all_valve_entity_ids:
+            if vid in self._missed_valve_entity_ids:
+                # Updated as soon as it is available again
+                continue
             vs = self.hass.states.get(vid)
             try:
                 if vs is None or float(vs.state) != new_valve_position:
@@ -605,12 +608,27 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
         await self._set_valve_position(new_valve_position)
         self._last_valve_update_temp = self._current_temp
 
-    async def _set_valve_position(self, position: float) -> None:
-        """Set the valve position using number.set_value service."""
+    def _is_valve_available(self, valve_entity_id: str) -> bool:
+        """Return if the valve accepts commands, which includes the state unknown."""
+        valve_state = self.hass.states.get(valve_entity_id)
+        return valve_state is not None and valve_state.state != STATE_UNAVAILABLE
+
+    async def _set_valve_position(
+        self, position: float, valve_entity_ids: list[str] | None = None
+    ) -> None:
+        """Set the position of the given valves, by default all (main + additional)."""
         _LOGGER.debug("Setting valve position to %s", position)
 
-        # Set position for all valves (main + additional)
         async def _set_single_valve(valve_entity_id: str) -> None:
+            if not self._is_valve_available(valve_entity_id):
+                if valve_entity_id not in self._missed_valve_entity_ids:
+                    self._missed_valve_entity_ids.add(valve_entity_id)
+                    _LOGGER.warning(
+                        "Valve %s is unavailable, its position will be updated when it is available again",
+                        valve_entity_id,
+                    )
+                return
+
             domain = valve_entity_id.split(".", 1)[0]
             try:
                 await self.hass.services.async_call(
@@ -628,7 +646,10 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
                 )
 
         await asyncio.gather(
-            *(_set_single_valve(vid) for vid in self._all_valve_entity_ids)
+            *(
+                _set_single_valve(vid)
+                for vid in valve_entity_ids or self._all_valve_entity_ids
+            )
         )
 
     def _schedule_deferred_update(self) -> None:
