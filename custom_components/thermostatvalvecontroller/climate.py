@@ -305,7 +305,7 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
         new_state = event.data["new_state"]
         if new_state is None or new_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
             _LOGGER.warning(
-                "Temperature sensor %s is %s, applying emergency valve position",
+                "Temperature sensor %s is %s",
                 self._temp_sensor_entity_id,
                 new_state.state if new_state else "removed",
             )
@@ -467,6 +467,15 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
     # Valve control
     async def _async_control_heating(self, force: bool = False) -> None:
         """Control the valve position."""
+        if (
+            self._hvac_mode != HVACMode.OFF
+            and self._valve_emergency_position is None
+            and (self._current_temp is None or self._target_temp is None)
+        ):
+            # Recalculate on recovery even if the temperature has not changed.
+            self._last_valve_update_temp = None
+            return
+
         current_valve_state = self.hass.states.get(self._valve_entity_id)
 
         if current_valve_state is None or current_valve_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
@@ -664,12 +673,15 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
         """Execute the deferred valve update after waiting for the delay."""
         try:
             await asyncio.sleep(delay)
-            _LOGGER.debug("Executing deferred valve update")
-            await self._async_control_heating()
         except asyncio.CancelledError:
             _LOGGER.debug("Deferred valve update was cancelled")
+            return
         finally:
             self._pending_update_task = None
+
+        # The timer has expired. The control loop may now update or schedule again.
+        _LOGGER.debug("Executing deferred valve update")
+        await self._async_control_heating()
 
     async def async_will_remove_from_hass(self) -> None:
         """Cancel any pending deferred updates when entity is removed."""

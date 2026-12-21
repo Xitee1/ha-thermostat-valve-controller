@@ -12,6 +12,7 @@ from homeassistant.components.number import DOMAIN as NUMBER_DOMAIN
 from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
 from homeassistant.helpers import selector
 from homeassistant.helpers.schema_config_entry_flow import (
+    SchemaCommonFlowHandler,
     SchemaConfigFlowHandler,
     SchemaFlowFormStep,
     SchemaFlowMenuStep,
@@ -69,7 +70,7 @@ VALVE_SCHEMA = vol.Schema(
         vol.Optional(CONF_MIN_CYCLE_DURATION): selector.DurationSelector(
             selector.DurationSelectorConfig(allow_negative=False)
         ),
-        vol.Optional(CONF_VALVE_EMERGENCY_POSITION, default=25): vol.Coerce(float),
+        vol.Optional(CONF_VALVE_EMERGENCY_POSITION): vol.Coerce(float),
         vol.Optional(CONF_MIN_TEMP_CHANGE_STEP, default=0): selector.NumberSelector(
             selector.NumberSelectorConfig(
                 mode=selector.NumberSelectorMode.BOX,
@@ -148,8 +149,20 @@ CONFIG_SCHEMA = vol.Schema(
     }
 ).extend(VALVE_SCHEMA.schema)
 
+
+async def _suggest_initial_valve_position(
+    _handler: SchemaCommonFlowHandler,
+) -> dict[str, float]:
+    """Pre-fill the emergency position only during initial setup."""
+    return {CONF_VALVE_EMERGENCY_POSITION: 25}
+
+
 CONFIG_FLOW: dict[str, SchemaFlowFormStep | SchemaFlowMenuStep] = {
-    "user": SchemaFlowFormStep(CONFIG_SCHEMA, next_step="valve_position"),
+    "user": SchemaFlowFormStep(
+        CONFIG_SCHEMA,
+        next_step="valve_position",
+        suggested_values=_suggest_initial_valve_position,
+    ),
     "valve_position": SchemaFlowFormStep(VALVE_POSITION_SCHEMA, next_step="thermostat"),
     "thermostat": SchemaFlowFormStep(THERMOSTAT_SCHEMA, next_step="presets"),
     "presets": SchemaFlowFormStep(PRESETS_SCHEMA),

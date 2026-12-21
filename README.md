@@ -20,7 +20,7 @@ This project uses my Home Assistant custom components template with dev containe
 - Multiple valves: Control multiple valves/radiators in the same room with a single climate entity. All valves get the same position.
 - HVAC modes `heat` and `off`: `off` sets all valves to the lowest position of the mapping. While the mode is `off`, manual changes of the valve position are kept.
 - Presets `home`, `away`, `comfort`, `eco`, `sleep` and `activity`: Only presets with a temperature are shown. Switching back to no preset restores the previous target temperature.
-- Emergency valve position: If the temperature sensor is unavailable, the valves are set to a position that keeps your room at an acceptable temperature.
+- Optional emergency valve position: In heat mode, the controller uses this position when the current or target temperature is unavailable. Leave it blank to suspend valve commands until both temperatures are available again. An open valve can continue heating during the outage.
 - Minimum cycle duration: Sets a minimum time between valve position updates. A blocked update is executed when the time has passed.
 - Minimum temperature change step: Updates the valve position only if the temperature has changed by a minimum amount since the last update.
 - Target temperature, HVAC mode and preset are restored after a restart of Home Assistant.
@@ -54,7 +54,7 @@ The setup has four steps. All settings can be changed later in the options of th
 | Thermostat valve entity | | `number` or `input_number` entity that sets the valve position |
 | Additional valve entities | | Further `number` or `input_number` entities. They get the same position as the main valve. |
 | Minimum cycle duration | | Minimum time the main valve keeps its position before the next update. Changes of HVAC mode, preset or target temperature are applied immediately. |
-| Emergency valve position | `25` | Valve position while the temperature sensor is `unavailable` or `unknown`, removed, or reports a non-numeric value |
+| Emergency valve position | `25` (suggested at setup) | Used when the sensor is `unavailable`, `unknown`, removed, or reports an invalid reading, or when the target temperature is missing. Leave blank to suspend valve commands. Enter `0` to use the lowest position in the mapping. |
 | Minimum temperature change step | `0` | Minimum temperature change since the last valve update before the valve position is updated again. `0` disables this check. Changes of HVAC mode, preset or target temperature are applied immediately. |
 
 ### Valve position mapping
