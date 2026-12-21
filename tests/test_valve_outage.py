@@ -61,13 +61,23 @@ class ValveOutageTests(unittest.IsolatedAsyncioTestCase):
     async def record_command(self, domain, service, data, blocking):
         self.commands.append((data["entity_id"], data["value"]))
 
-    async def valve_changed(self, entity_id, state):
+    def change_valve(self, entity_id, state):
         """Change the state of a valve, None removes the entity."""
+        old_state = self.states[entity_id]
         new_state = None if state is None else State(entity_id, state)
         self.states[entity_id] = new_state
         self.controller._async_valve_changed(
-            Mock(data={"entity_id": entity_id, "new_state": new_state})
+            Mock(
+                data={
+                    "entity_id": entity_id,
+                    "old_state": old_state,
+                    "new_state": new_state,
+                }
+            )
         )
+
+    async def valve_changed(self, entity_id, state):
+        self.change_valve(entity_id, state)
         await asyncio.gather(*self.tasks)
 
     async def sensor_changed(self, value):
@@ -100,11 +110,96 @@ class ValveOutageTests(unittest.IsolatedAsyncioTestCase):
                     self.assert_commands((EXTRA, 10))
                     # The position is calculated again when the valve returns.
                     self.controller._target_temp = 25
-                    self.states[EXTRA] = State(EXTRA, "10")
                     await self.valve_changed(MAIN, returned)
-                    self.assert_commands((MAIN, 80), (EXTRA, 80))
+                    self.assert_commands((MAIN, 80))
                     await self.valve_changed(MAIN, "80")
                     self.assert_commands()
+
+    async def test_update_missed_again_while_catching_up_is_applied_on_next_return(
+        self,
+    ):
+        for mode, expected in ((HVACMode.HEAT, 80), (HVACMode.OFF, 10)):
+            for error in (None, TimeoutError):
+                with self.subTest(mode=mode, error=error):
+
+                    async def fail_again(*args, error=error, **kwargs):
+                        await self.record_command(*args, **kwargs)
+                        self.change_valve(MAIN, "unavailable")
+                        if error:
+                            raise error
+
+                    self.controller._target_temp = 25
+                    self.states[EXTRA] = State(EXTRA, str(expected))
+                    await self.valve_changed(MAIN, "unavailable")
+                    await self.controller.async_set_hvac_mode(mode)
+                    self.commands.clear()
+                    set_value = self.controller.hass.services.async_call
+                    set_value.side_effect = fail_again
+                    await self.valve_changed(MAIN, "50")
+                    self.assert_commands((MAIN, expected))
+                    set_value.side_effect = self.record_command
+                    await self.valve_changed(MAIN, "50")
+                    self.assert_commands((MAIN, expected))
+                    # The update is done, another outage does not repeat it.
+                    await self.valve_changed(MAIN, "unavailable")
+                    await self.valve_changed(MAIN, "50")
+                    self.assert_commands()
+
+    async def test_available_valve_that_rejects_the_update_is_not_retried(self):
+        async def reject(*args, **kwargs):
+            await self.record_command(*args, **kwargs)
+            raise ValueError
+
+        await self.valve_changed(MAIN, "unavailable")
+        await self.controller.async_set_hvac_mode(HVACMode.OFF)
+        self.commands.clear()
+        self.controller.hass.services.async_call.side_effect = reject
+        await self.valve_changed(MAIN, "unknown")
+        self.assert_commands((MAIN, 10))
+        for state in ("50", "50", "51"):
+            await self.valve_changed(MAIN, state)
+        self.assert_commands()
+
+    async def test_only_returned_valve_is_updated(self):
+        self.controller._min_temp_change_step = 1
+        await self.valve_changed(MAIN, "unavailable")
+        await self.sensor_changed("18.9")
+        self.assert_commands((EXTRA, 80))
+        await self.valve_changed(EXTRA, "80")
+        # The change is too small to move the available valve.
+        await self.sensor_changed("19.8")
+        self.assert_commands()
+        self.controller._pending_update_task = pending = Mock()
+        pending.done.return_value = False
+        await self.valve_changed(MAIN, "10")
+        self.assert_commands((MAIN, 50))
+        pending.cancel.assert_not_called()
+        await self.valve_changed(MAIN, "50")
+        # The available valve still follows its own last update at 18.9.
+        await self.sensor_changed("19.9")
+        self.assert_commands((MAIN, 50), (EXTRA, 50))
+
+    async def test_two_valves_returning_together_get_one_command_each(self):
+        for valve in (MAIN, EXTRA):
+            await self.valve_changed(valve, "unavailable")
+        await self.controller.async_set_temperature(temperature=25)
+        for valve in (MAIN, EXTRA):
+            self.change_valve(valve, "50")
+        await asyncio.gather(*self.tasks)
+        self.assert_commands((MAIN, 80), (EXTRA, 80))
+
+    async def test_missed_update_does_not_count_for_the_minimum_change(self):
+        self.controller._all_valve_entity_ids = [MAIN]
+        self.controller._min_temp_change_step = 1
+        self.controller._last_valve_update_temp = 20
+        await self.valve_changed(MAIN, "unavailable")
+        await self.sensor_changed("21.1")
+        await self.sensor_changed("20")
+        await self.valve_changed(MAIN, "50")
+        await self.sensor_changed("20.9")
+        self.assert_commands()
+        await self.sensor_changed("21")
+        self.assert_commands((MAIN, 10))
 
     async def test_one_warning_per_outage(self):
         for _ in range(2):
@@ -175,7 +270,5 @@ class ValveOutageTests(unittest.IsolatedAsyncioTestCase):
                     self.assert_commands()
                     await self.valve_changed(MAIN, "50")
                     self.assert_commands((MAIN, expected))
-                    self.states[MAIN] = State(MAIN, str(expected))
                     await self.valve_changed(EXTRA, "50")
-                    self.assertIn((EXTRA, expected), self.commands)
-                    self.commands.clear()
+                    self.assert_commands((EXTRA, expected))
