@@ -7,6 +7,7 @@ from datetime import timedelta, datetime
 
 from homeassistant.components.climate import ClimateEntity
 from homeassistant.components.climate.const import (
+    ATTR_HVAC_MODE,
     ClimateEntityFeature,
     HVACAction,
     HVACMode,
@@ -215,6 +216,8 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
         self._pending_update_task: asyncio.Task | None = None
         self._min_temp_change_step = min_temp_change_step
         self._last_valve_update_temp: float | None = None
+        # Valves that were unavailable when their position should have been set
+        self._missed_valve_entity_ids: set[str] = set()
 
         self._valve_position_mapping = valve_position_mapping
         self._sorted_valve_mapping_keys = sorted(self._valve_position_mapping.keys())
@@ -254,19 +257,9 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
                 if event is not None:
                     self.async_write_ha_state()
 
-            if any(
-                (vs := self.hass.states.get(vid))
-                and vs.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
-                for vid in self._all_valve_entity_ids
-            ):
-                self.hass.async_create_task(
-                    self._check_valve_initial_state(), eager_start=True
-                )
-
-        if self.hass.state is CoreState.running:
-            _async_startup()
-        else:
-            self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_START, _async_startup)
+            self.hass.async_create_task(
+                self._check_valve_initial_state(), eager_start=True
+            )
 
         # Restore previous state if available
         if (last_state := await self.async_get_last_state()) is not None:
@@ -297,6 +290,12 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
         if self._hvac_mode not in self.hvac_modes:
             self._hvac_mode = HVACMode.OFF
 
+        # Control the valve only after mode, target temperature and preset are restored
+        if self.hass.state is CoreState.running:
+            _async_startup()
+        else:
+            self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_START, _async_startup)
+
         self.async_write_ha_state()
 
     async def _async_sensor_changed(self, event: Event[EventStateChangedData]) -> None:
@@ -321,14 +320,55 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
     def _async_valve_changed(self, event: Event[EventStateChangedData]) -> None:
         """Handle valve position state changes."""
         new_state = event.data["new_state"]
-        # old_state = event.data["old_state"]
+        old_state = event.data["old_state"]
         if new_state is None:
             return
         # if old_state is None:
         #     self.hass.async_create_task(
         #         self._check_switch_initial_state(), eager_start=True
         #     )
+        if (
+            new_state.entity_id in self._missed_valve_entity_ids
+            and new_state.state != STATE_UNAVAILABLE
+            and (old_state is None or old_state.state == STATE_UNAVAILABLE)
+        ):
+            self.hass.async_create_task(
+                self._catch_up_valve(new_state.entity_id), eager_start=True
+            )
         self.async_write_ha_state()
+
+    async def _catch_up_valve(self, valve_entity_id: str) -> None:
+        """Apply the current position to a valve that missed an update.
+
+        The other valves are left alone. They follow the minimum temperature change
+        and cycle duration, or may have been changed manually while the mode is off.
+        """
+        if self._hvac_mode == HVACMode.OFF:
+            await self._set_valve_position(self._min_valve_position, [valve_entity_id])
+            return
+
+        if self._is_control_suspended:
+            self._missed_valve_entity_ids.discard(valve_entity_id)
+            return
+
+        current_temp = self._current_temp
+        position = self._calculate_valve_position(valve_entity_id)
+        if self._is_valve_at_position(valve_entity_id, position):
+            self._missed_valve_entity_ids.discard(valve_entity_id)
+            return
+
+        # Valves that missed an update as well are handled when they return.
+        other_valves_at_position = all(
+            self._is_valve_at_position(vid, position)
+            for vid in self._all_valve_entity_ids
+            if vid != valve_entity_id and vid not in self._missed_valve_entity_ids
+        )
+        await self._set_valve_position(position, [valve_entity_id])
+        if (
+            other_valves_at_position
+            and valve_entity_id not in self._missed_valve_entity_ids
+        ):
+            self._last_valve_update_temp = current_temp
 
     async def _check_valve_initial_state(self) -> None:
         """Sets the valve to the correct position on startup."""
@@ -458,44 +498,41 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
         """Set new target temperature."""
         if (temperature := kwargs.get(ATTR_TEMPERATURE)) is None:
             return
+        if (hvac_mode := kwargs.get(ATTR_HVAC_MODE)) is not None:
+            self._valid_mode_or_raise("hvac", hvac_mode, self.hvac_modes)
         self._attr_preset_mode = self._presets_inv.get(temperature, PRESET_NONE)
         self._target_temp = temperature
+        if hvac_mode is not None:
+            await self.async_set_hvac_mode(hvac_mode)
+            return
         await self._async_control_heating(force=True)
         self.async_write_ha_state()
 
     # Valve control
-    async def _async_control_heating(self, force: bool = False) -> None:
-        """Control the valve position."""
-        if (
+    @property
+    def _is_control_suspended(self) -> bool:
+        """Return if a temperature is missing and no emergency position is set."""
+        return (
             self._hvac_mode != HVACMode.OFF
             and self._valve_emergency_position is None
             and (self._current_temp is None or self._target_temp is None)
-        ):
+        )
+
+    async def _async_control_heating(self, force: bool = False) -> None:
+        """Control the valve position."""
+        if self._is_control_suspended:
             # Recalculate on recovery even if the temperature has not changed.
             self._last_valve_update_temp = None
             return
 
-        current_valve_state = self.hass.states.get(self._valve_entity_id)
-
-        if current_valve_state is None or current_valve_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-            _LOGGER.error(
-                "Failed to update the valve position because entity %s is not available (state: %s)",
-                self._valve_entity_id,
-                current_valve_state.state if current_valve_state else "missing",
-            )
-            return
-
-        try:
-            current_valve_position = float(current_valve_state.state)
-        except (ValueError, TypeError):
-            _LOGGER.error(
-                "Failed to update the valve position because parsing of the current state has failed: %s",
-                current_valve_state.state,
-            )
-            return
-
         # Check if we are in the min cycle duration, skip updating valve if so.
-        if not force and self._min_cycle_duration:
+        # An unavailable main valve has no position to keep.
+        if (
+            not force
+            and self._min_cycle_duration
+            and self._is_valve_available(self._valve_entity_id)
+        ):
+            current_valve_state = self.hass.states.get(self._valve_entity_id)
             try:
                 # Check if the valve has been in its current state for the minimum duration
                 long_enough = condition.state(
@@ -554,56 +591,73 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
             # ...and do not perform further actions
             return
 
-        def calculate_valve_position(
-            current_temp: float | None, target_temp: float | None
-        ) -> float:
-            """Calculate the valve position based on the current and target temperature."""
-            if current_temp is None or target_temp is None:
-                _LOGGER.warning(
-                    "Current or target temperature is None, setting valve %s to emergency position",
-                    self._valve_entity_id,
-                )
-                return self._valve_emergency_position or self._min_valve_position
-
-            temp_difference = round(target_temp - current_temp, 1)
-
-            for threshold in reversed(self._sorted_valve_mapping_keys):
-                if temp_difference > threshold:
-                    return self._valve_position_mapping[threshold]
-            return self._min_valve_position
-
         # Get new valve position
-        new_valve_position = calculate_valve_position(
-            current_temp=self._current_temp, target_temp=self._target_temp
-        )
+        new_valve_position = self._calculate_valve_position(self._valve_entity_id)
         # Skip update only if all valves are already at the target position
         # TODO maybe add an option to force update it no matter the current state
         #       (in case the thermostat did not report a state update and the actual value is different).
         #       Need to check if that would even work or if HA would ignore it if we set the same state again
         #       (maybe this check here isn't even neccessary in this case).
-        all_valves_at_target = True
-        for vid in self._all_valve_entity_ids:
-            vs = self.hass.states.get(vid)
-            try:
-                if vs is None or float(vs.state) != new_valve_position:
-                    all_valves_at_target = False
-                    break
-            except (ValueError, TypeError):
-                all_valves_at_target = False
-                break
-        if all_valves_at_target:
+        if all(
+            self._is_valve_at_position(vid, new_valve_position)
+            for vid in self._all_valve_entity_ids
+            # Updated as soon as it is available again
+            if vid not in self._missed_valve_entity_ids or self._is_valve_available(vid)
+        ):
             return
 
         # Set the new valve position and set the last update temp
-        await self._set_valve_position(new_valve_position)
-        self._last_valve_update_temp = self._current_temp
+        if await self._set_valve_position(new_valve_position):
+            self._last_valve_update_temp = self._current_temp
 
-    async def _set_valve_position(self, position: float) -> None:
-        """Set the valve position using number.set_value service."""
+    def _calculate_valve_position(self, valve_entity_id: str) -> float:
+        """Calculate the valve position based on the current and target temperature."""
+        if self._current_temp is None or self._target_temp is None:
+            _LOGGER.warning(
+                "Current or target temperature is None, setting valve %s to emergency position",
+                valve_entity_id,
+            )
+            return self._valve_emergency_position or self._min_valve_position
+
+        temp_difference = round(self._target_temp - self._current_temp, 1)
+
+        for threshold in reversed(self._sorted_valve_mapping_keys):
+            if temp_difference > threshold:
+                return self._valve_position_mapping[threshold]
+        return self._min_valve_position
+
+    def _is_valve_available(self, valve_entity_id: str) -> bool:
+        """Return if the valve accepts commands, which includes the state unknown."""
+        valve_state = self.hass.states.get(valve_entity_id)
+        return valve_state is not None and valve_state.state != STATE_UNAVAILABLE
+
+    def _is_valve_at_position(self, valve_entity_id: str, position: float) -> bool:
+        """Return if the valve reports the given position."""
+        valve_state = self.hass.states.get(valve_entity_id)
+        try:
+            return valve_state is not None and float(valve_state.state) == position
+        except (ValueError, TypeError):
+            return False
+
+    async def _set_valve_position(
+        self, position: float, valve_entity_ids: list[str] | None = None
+    ) -> bool:
+        """Set the position of the given valves, by default all (main + additional).
+
+        Return if a command was sent to at least one valve.
+        """
         _LOGGER.debug("Setting valve position to %s", position)
 
-        # Set position for all valves (main + additional)
-        async def _set_single_valve(valve_entity_id: str) -> None:
+        async def _set_single_valve(valve_entity_id: str) -> bool:
+            if not self._is_valve_available(valve_entity_id):
+                if valve_entity_id not in self._missed_valve_entity_ids:
+                    self._missed_valve_entity_ids.add(valve_entity_id)
+                    _LOGGER.warning(
+                        "Valve %s is unavailable, its position will be updated when it is available again",
+                        valve_entity_id,
+                    )
+                return False
+
             domain = valve_entity_id.split(".", 1)[0]
             try:
                 await self.hass.services.async_call(
@@ -619,9 +673,19 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
                     position,
                     exc_info=True,
                 )
+            else:
+                # Keep a missed update if the valve failed again in the meantime.
+                if self._is_valve_available(valve_entity_id):
+                    self._missed_valve_entity_ids.discard(valve_entity_id)
+            return True
 
-        await asyncio.gather(
-            *(_set_single_valve(vid) for vid in self._all_valve_entity_ids)
+        return any(
+            await asyncio.gather(
+                *(
+                    _set_single_valve(vid)
+                    for vid in valve_entity_ids or self._all_valve_entity_ids
+                )
+            )
         )
 
     def _schedule_deferred_update(self) -> None:
