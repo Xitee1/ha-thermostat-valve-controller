@@ -7,6 +7,7 @@ from datetime import timedelta, datetime
 
 from homeassistant.components.climate import ClimateEntity
 from homeassistant.components.climate.const import (
+    ATTR_HVAC_MODE,
     ClimateEntityFeature,
     HVACAction,
     HVACMode,
@@ -263,11 +264,6 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
                     self._check_valve_initial_state(), eager_start=True
                 )
 
-        if self.hass.state is CoreState.running:
-            _async_startup()
-        else:
-            self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_START, _async_startup)
-
         # Restore previous state if available
         if (last_state := await self.async_get_last_state()) is not None:
             # Restore target temperature
@@ -296,6 +292,12 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
         # Set default hvac mode to off if still None
         if self._hvac_mode not in self.hvac_modes:
             self._hvac_mode = HVACMode.OFF
+
+        # Control the valve only after mode, target temperature and preset are restored
+        if self.hass.state is CoreState.running:
+            _async_startup()
+        else:
+            self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_START, _async_startup)
 
         self.async_write_ha_state()
 
@@ -458,8 +460,13 @@ class ValveControllerClimate(ClimateEntity, RestoreEntity):
         """Set new target temperature."""
         if (temperature := kwargs.get(ATTR_TEMPERATURE)) is None:
             return
+        if (hvac_mode := kwargs.get(ATTR_HVAC_MODE)) is not None:
+            self._valid_mode_or_raise("hvac", hvac_mode, self.hvac_modes)
         self._attr_preset_mode = self._presets_inv.get(temperature, PRESET_NONE)
         self._target_temp = temperature
+        if hvac_mode is not None:
+            await self.async_set_hvac_mode(hvac_mode)
+            return
         await self._async_control_heating(force=True)
         self.async_write_ha_state()
 
