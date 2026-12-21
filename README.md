@@ -59,7 +59,7 @@ The setup has four steps. All settings can be changed later in the options of th
 
 ### Valve position mapping
 
-The mapping assigns a valve position to the difference between target and current temperature (target − current, rounded to 0.1). Each key is a temperature difference, each value is a valve position. The position of a key applies if the difference is greater than the key.
+The controller subtracts the current temperature from the target and rounds the difference to the nearest 0.1 degree. It uses the valve position of the highest mapping key strictly below that difference. At an exact threshold, the previous step still applies. If the difference is at or below the lowest key, the controller uses the smallest valve position in the mapping. Both current and target temperatures can be 0.0.
 
 Default mapping:
 
@@ -90,8 +90,8 @@ Resulting valve positions:
 | > 0.7 to 1.0 | 90 |
 | > 1.0 to 1.3 | 100 |
 | > 1.3 to 1.7 | 120 |
-| > 1.7 to < 2.0 | 150 |
-| ≥ 2.0 | 180 |
+| > 1.7 to 2.0 | 150 |
+| > 2.0 | 180 |
 
 Example: Target 21.0 °C, current 20.7 °C. The difference is 0.3, so the valve is set to 50.
 
