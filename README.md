@@ -21,6 +21,7 @@ This project uses my Home Assistant custom components template with dev containe
 - HVAC modes `heat` and `off`: `off` sets all valves to the lowest position of the mapping. While the mode is `off`, manual changes of the valve position are kept. Creating or reloading the entry while the mode is `off`, which includes saving the options, also closes manually opened valves.
 - Presets `home`, `away`, `comfort`, `eco`, `sleep` and `activity`: Only presets with a temperature are shown. Switching back to no preset restores the previous target temperature.
 - Optional emergency valve position: In heat mode, the controller uses this position when the current or target temperature is unavailable. Leave it blank to suspend valve commands until both temperatures are available again. An open valve can continue heating during the outage.
+- Valve outages: A position update that a valve missed while it was unavailable is applied as soon as the valve is available again.
 - Minimum cycle duration: Sets a minimum time between valve position updates. A blocked update is executed when the time has passed.
 - Minimum temperature change step: Updates the valve position only if the temperature has changed by a minimum amount since the last update.
 - Target temperature, HVAC mode and preset are restored after a restart of Home Assistant.
